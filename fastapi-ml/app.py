@@ -1,17 +1,35 @@
+# import datetime
+from datetime import datetime
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
+import numpy as np
 from pydantic import BaseModel,Field,computed_field
+import json
 from typing import Literal,Annotated
 import pickle
 import pandas as pd
-
+import time
 import os
 
+predictions = []
+train_age_mean = 29
 model_path = os.path.join(os.path.dirname(__file__), "model.pkl")
 
 with open(model_path, "rb") as f:
     model = pickle.load(f)
 app = FastAPI()
+
+
+@app.middleware("http")
+async def log_requests(request, call_next):
+    start = time.time()
+    
+    response = await call_next(request)
+    
+    duration = time.time() - start
+    print(f"{request.method} {request.url} took {duration:.4f}s")
+    
+    return response
 
 #pydantic model for input data
 class InputData(BaseModel):
@@ -31,49 +49,52 @@ class InputData(BaseModel):
     
     Embarked_S: Annotated[int, Field(ge=0, le=1, description="1 if embarked at S, else 0")]
 
+        
     
-@computed_field
-@property
-def Embarked_C(self) -> int:
-    if self.Embarked_Q == 0 and self.Embarked_S == 0:
-        return 1
-    return 0
 
+   
+    
+    
 
-@computed_field
-@property       
-@computed_field
-@property       
-def features(self) -> list:
-    return [
-        self.Pclass,
-        self.Sex,
-        self.Age,
-        self.SibSp,
-        self.Parch,
-        self.Fare,
-        self.Embarked_Q,
-        self.Embarked_S
-    ]
+@app.get("/")
+def home():
+    return {"message": "working"}
+
 @app.post("/predict")
 def predict(data: InputData):
-    df = pd.DataFrame([{
-        "Pclass": data.Pclass,
-        "Sex": data.Sex,
-        "Age": data.Age,
-        "SibSp": data.SibSp,
-        "Parch": data.Parch,
-        "Fare": data.Fare,
-        "Embarked_Q": data.Embarked_Q,
-        "Embarked_S": data.Embarked_S
-    }])
-    
-    prediction = model.predict(df)[0]
-    proba = model.predict_proba(df)[0].max()
 
-    result = "Survived" if prediction == 1 else "Not Survived"
+    try:
+        df = pd.DataFrame([data.model_dump()])
 
-    return {
-        "prediction": result,
-        "confidence": float(proba)
-    }
+        prediction = model.predict(df)[0]
+        proba = model.predict_proba(df)[0].max()
+
+        result = "Survived" if prediction == 1 else "Not Survived"
+
+        # -------- LOGGING --------
+        log_data = {
+            "time": datetime.now().isoformat(),
+            "input": data.model_dump(),
+            "prediction": result,
+            "confidence": float(proba)
+        }
+
+        print(json.dumps(log_data))
+
+        # -------- MONITORING --------
+        predictions.append(float(proba))
+
+        print("Mean confidence:", np.mean(predictions))
+        print("Std confidence:", np.std(predictions))
+
+        # -------- DRIFT CHECK --------
+        if abs(data.Age - train_age_mean) > 20:
+            print("⚠️ Possible data drift detected")
+
+        return {
+            "prediction": result,
+            "confidence": float(proba)
+        }
+
+    except Exception as e:
+        return {"error": str(e)}
