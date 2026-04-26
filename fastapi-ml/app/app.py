@@ -1,4 +1,4 @@
-# import datetime
+
 from datetime import datetime
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
@@ -10,26 +10,37 @@ import pickle
 import pandas as pd
 import time
 import os
-
+# from features import FeatureStore
+# from evaluation import log_metrics
+from ml.features import FeatureStore
+from ml.evaluation import log_metrics
+app = FastAPI()
 predictions = []
 train_age_mean = 29
-model_path = os.path.join(os.path.dirname(__file__), "model.pkl")
+def load_model():
+    base_dir = os.path.dirname(__file__)
+    config_path = os.path.join(base_dir, "..", "current_model.txt")
 
-with open(model_path, "rb") as f:
-    model = pickle.load(f)
-app = FastAPI()
+    with open(config_path, "r") as f:
+        relative_path = f.read().strip()
+
+    model_path = os.path.join(base_dir, "..", relative_path)
+
+    with open(model_path, "rb") as f:
+        return pickle.load(f)
+
+model = load_model()
 
 
 @app.middleware("http")
 async def log_requests(request, call_next):
-    start = time.time()
-    
     response = await call_next(request)
-    
-    duration = time.time() - start
-    print(f"{request.method} {request.url} took {duration:.4f}s")
-    
     return response
+
+# routes
+@app.get("/")
+def home():
+    return {"message": "API running"}
 
 #pydantic model for input data
 class InputData(BaseModel):
@@ -60,40 +71,44 @@ class InputData(BaseModel):
 def home():
     return {"message": "working"}
 
+@app.post("/reload-model")
+def reload_model():
+    global model
+    model = load_model()
+    return {"message": "Model reloaded successfully"}
+
 @app.post("/predict")
 def predict(data: InputData):
 
     try:
-        df = pd.DataFrame([data.model_dump()])
+        start = time.time()
+
+        raw = data.model_dump()
+
+        # ✅ USE SAME FEATURE PIPELINE
+        fs = FeatureStore()
+        df = fs.engineer_features(raw)
 
         prediction = model.predict(df)[0]
         proba = model.predict_proba(df)[0].max()
 
+        latency = time.time() - start
+
         result = "Survived" if prediction == 1 else "Not Survived"
 
-        # -------- LOGGING --------
-        log_data = {
-            "time": datetime.now().isoformat(),
-            "input": data.model_dump(),
-            "prediction": result,
-            "confidence": float(proba)
-        }
-
-        print(json.dumps(log_data))
-
-        # -------- MONITORING --------
-        predictions.append(float(proba))
-
-        print("Mean confidence:", np.mean(predictions))
-        print("Std confidence:", np.std(predictions))
-
-        # -------- DRIFT CHECK --------
-        if abs(data.Age - train_age_mean) > 20:
-            print("⚠️ Possible data drift detected")
+        # ✅ Proper logging (Week 8)
+        log_metrics(
+            {
+                "prediction": int(prediction),
+                "confidence": float(proba)
+            },
+            latency=latency
+        )
 
         return {
             "prediction": result,
-            "confidence": float(proba)
+            "confidence": float(proba),
+            "latency": latency
         }
 
     except Exception as e:
